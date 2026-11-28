@@ -27,11 +27,12 @@ pub enum Screen {
 }
 
 /// The menu's rows.
-pub const MENU_ROWS: usize = 8;
-pub const ROW_NAME: usize = 4;
-pub const ROW_PLAY: usize = 5;
-pub const ROW_HOST: usize = 6;
-pub const ROW_JOIN: usize = 7;
+pub const MENU_ROWS: usize = 9;
+pub const ROW_PEOPLE: usize = 3;
+pub const ROW_NAME: usize = 5;
+pub const ROW_PLAY: usize = 6;
+pub const ROW_HOST: usize = 7;
+pub const ROW_JOIN: usize = 8;
 
 /// Where the game is.
 pub enum Session {
@@ -51,6 +52,36 @@ pub struct Guest {
     pub view: Option<View>,
 }
 
+/// Something on the screen that does one thing when tapped or clicked.
+/// Every choice in the game has one, so it plays on a touch screen: a tap
+/// is a left click, and nothing needs a right click, a drag or hovering.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Button {
+    /// A menu row's value, one step down or up.
+    Change(usize, i32),
+    Quit,
+    /// Back a step: stop typing an address, or leave the Join screen or a
+    /// lobby.
+    Back,
+    TypeAddress,
+    JoinTyped,
+    Deal,
+    /// Pick a seat in the host's lobby.
+    Seat(usize),
+    /// Move whoever sits at a seat one seat on (1) or back (-1).
+    Move(usize, i32),
+    Draw,
+    Help,
+    /// Back to the menu from the table.
+    Menu,
+    /// Ready for the next hand or game.
+    Next,
+    /// Put the tile back instead of choosing an end for it.
+    CancelEnd,
+    /// The person called to the screen takes it.
+    Reveal,
+}
+
 /// The places to click, from the last frame drawn.
 #[derive(Clone, Debug, Default)]
 pub struct Hits {
@@ -58,6 +89,8 @@ pub struct Hits {
     pub ends: Vec<(i32, i32, i32, i32, Arm)>,
     pub boneyard: Option<(i32, i32, i32, i32)>,
     pub rows: Vec<(i32, i32, i32, i32, usize)>,
+    /// Checked before everything else; the first that holds the point wins.
+    pub buttons: Vec<(i32, i32, i32, i32, Button)>,
 }
 
 fn inside(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
@@ -88,7 +121,16 @@ pub struct App {
     pub help: bool,
     pub hits: Hits,
     pub quit: bool,
+    /// The seat whose hand is shown: always 0, except with several people
+    /// at this keyboard, when it is whoever last took the screen.
+    pub viewer: usize,
+    /// With several people at this keyboard: the seat called to the
+    /// screen. Every hand is face down until they take it.
+    pub curtain: Option<usize>,
+    /// Several people take turns at this keyboard (hot seat).
+    pub hot: bool,
     seed: u64,
+    snapshot_at: Instant,
 }
 
 impl App {
@@ -105,6 +147,7 @@ impl App {
                 players: if demo { 4 } else { 2 },
                 teams: false,
                 strength: Strength::Normal,
+                people: 1,
             },
             name,
             menu_row: ROW_PLAY,
@@ -121,7 +164,11 @@ impl App {
             help: false,
             hits: Hits::default(),
             quit: false,
+            viewer: 0,
+            curtain: None,
+            hot: false,
             seed,
+            snapshot_at: Instant::now(),
         };
         if demo {
             app.play_here();
@@ -132,17 +179,23 @@ impl App {
     /// The game as this seat sees it.
     pub fn view(&self) -> Option<View> {
         match &self.session {
-            Session::Here(table) => Some(table.view(0)),
+            Session::Here(table) => Some(table.view(self.viewer)),
             Session::Guest(guest) => guest.view.clone(),
             _ => None,
         }
+    }
+
+    /// Whether "you" means one person: not in the demo, and not with
+    /// several people taking turns here, who go by their names.
+    pub fn solo(&self) -> bool {
+        !self.demo && !self.hot
     }
 
     /// The name for `seat`: "You" here, people by their names, computer
     /// players by where they sit.
     pub fn name(&self, view: &View, seat: usize) -> String {
         let place = view.place(seat);
-        if place == 0 && !self.demo {
+        if place == 0 && self.solo() {
             return "You".into();
         }
         if let Some(name) = &view.names[seat] {
@@ -173,29 +226,88 @@ impl App {
         self.cursor = 0;
         self.choosing = None;
         self.help = false;
+        self.viewer = 0;
+        self.curtain = None;
+        self.hot = false;
     }
 
+    /// A game here: the people at this keyboard in the first seats, the
+    /// computer in the rest.
     fn play_here(&mut self) {
         let players = self.settings.players;
+        let people = if self.demo { 0 } else { self.settings.people() };
         let sitters = (0..players)
+            .map(|seat| {
+                if seat < people {
+                    Sitter::Here
+                } else if self.demo {
+                    Sitter::Computer(Strength::Hard)
+                } else {
+                    Sitter::Computer(self.settings.strength)
+                }
+            })
+            .collect();
+        // several people go by their names: the menu's for the first, then
+        // Player 2 and on
+        let names = (0..players)
             .map(|seat| match seat {
-                0 if self.demo => Sitter::Computer(Strength::Hard),
-                0 => Sitter::Here,
-                _ => Sitter::Computer(self.settings.strength),
+                0 if people > 1 => Some(self.name.clone()),
+                _ if seat < people => Some(format!("Player {}", seat + 1)),
+                _ => None,
             })
             .collect();
         let (table, update) = Table::new(
             self.settings,
             sitters,
-            vec![None; players],
+            names,
             None,
             self.next_seed(),
             self.demo,
         );
         self.reset_table();
+        self.hot = people > 1;
+        log::info!("play here: {players} players, {people} at this keyboard");
         self.session = Session::Here(table);
         self.screen = Screen::Table;
         self.absorb(update);
+    }
+
+    /// With several people here: call the next of them to the screen when
+    /// the turn comes round to them, hiding every hand until they take it.
+    /// A new deal always calls someone, so nobody sees the next hand early.
+    fn follow_turn(&mut self, dealt: bool) {
+        if !self.hot {
+            return;
+        }
+        let Session::Here(table) = &self.session else {
+            return;
+        };
+        let call = match table.next_here() {
+            // between hands every hand is shown in the box anyway
+            None => None,
+            Some(due) if dealt || self.curtain.is_some() || due != self.viewer => Some(due),
+            Some(_) => None,
+        };
+        if call != self.curtain {
+            log::info!("curtain: {:?} (was {:?}, viewer {})", call, self.curtain, self.viewer);
+            self.curtain = call;
+            self.choosing = None;
+        }
+    }
+
+    /// The person called to the screen takes it: their hand is shown.
+    fn reveal(&mut self) {
+        if let Some(seat) = self.curtain.take() {
+            log::info!("seat {seat} takes the screen");
+            self.viewer = seat;
+            self.choosing = None;
+            self.cursor = 0;
+            if let Some(view) = self.view()
+                && let Some(m) = view.must_play
+            {
+                self.cursor = view.hand.iter().position(|&t| t == m).unwrap_or(0);
+            }
+        }
     }
 
     fn next_seed(&mut self) -> u64 {
@@ -257,6 +369,9 @@ impl App {
             _ => {}
         }
         self.session = Session::None;
+        self.hot = false;
+        self.curtain = None;
+        self.viewer = 0;
         self.finder = None;
         self.typing = None;
         self.notice = notice;
@@ -265,7 +380,11 @@ impl App {
 
     /// Whether the person is to move now.
     pub fn your_turn(&self, view: &View) -> bool {
-        self.screen == Screen::Table && !self.demo && !self.help && view.my_turn()
+        self.screen == Screen::Table
+            && !self.demo
+            && !self.help
+            && self.curtain.is_none()
+            && view.my_turn()
     }
 
     /// The tile under the cursor and where it can go, if it can be played.
@@ -299,7 +418,7 @@ impl App {
     fn act(&mut self, action: Action) {
         self.choosing = None;
         match &mut self.session {
-            Session::Here(table) => match table.act(0, action) {
+            Session::Here(table) => match table.act(self.viewer, action) {
                 Ok(update) => self.absorb(update),
                 Err(e) => log::warn!("{e}"),
             },
@@ -321,8 +440,12 @@ impl App {
     fn ready(&mut self) {
         match &mut self.session {
             Session::Here(table) => {
-                let update = table.ready(0);
-                self.absorb(update);
+                // one press is ready for everyone at this keyboard
+                let updates: Vec<Update> =
+                    table.here().into_iter().map(|seat| table.ready(seat)).collect();
+                for update in updates {
+                    self.absorb(update);
+                }
             }
             Session::Guest(guest) => {
                 let _ = guest.conn.send(&ToHost::Ready);
@@ -334,11 +457,14 @@ impl App {
     /// Take in what changed: messages for the log, the last tile played.
     fn absorb(&mut self, update: Update) {
         let Some(view) = self.view() else { return };
-        let you = |seat: usize| view.place(seat) == 0 && !self.demo;
+        let solo = self.solo();
+        let you = |seat: usize| view.place(seat) == 0 && solo;
+        let mut dealt = false;
         for e in &update.events {
             log::debug!("{e:?}");
             let msg = match e {
                 Event::Dealt { who, by_lot } => {
+                    dealt = true;
                     self.last = None;
                     self.choosing = None;
                     let leads = if you(*who) { "lead" } else { "leads" };
@@ -410,9 +536,16 @@ impl App {
         if self.log.len() > 50 {
             self.log.drain(..self.log.len() - 50);
         }
+        self.follow_turn(dealt);
+        let Some(view) = self.view() else { return };
         let only_pass = view.legal() == vec![Action::Pass];
         if !update.events.is_empty() && self.your_turn(&view) && only_pass {
-            self.log.push("You cannot play.".into());
+            let line = if self.solo() {
+                "You cannot play.".to_string()
+            } else {
+                format!("{} cannot play.", self.name(&view, view.seat))
+            };
+            self.log.push(line);
         }
         if !view.my_turn() {
             self.choosing = None;
@@ -425,6 +558,10 @@ impl App {
 
     /// Time passes: the table moves on, the network brings news.
     pub fn tick(&mut self, now: Instant) {
+        if now >= self.snapshot_at {
+            self.snapshot_at = now + std::time::Duration::from_secs(1);
+            self.snapshot();
+        }
         if let Some(finder) = &mut self.finder {
             finder.poll(now);
             self.join_row = self.join_row.min(finder.found.len());
@@ -446,6 +583,37 @@ impl App {
             }
             Session::None => {}
         }
+    }
+
+    /// The state once a second in the session log, to follow a game from
+    /// the log alone.
+    fn snapshot(&self) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let game = self.view().map(|v| {
+            format!(
+                "seat {} turn {} hand {} phase {:?} cards {:?} scores {:?}",
+                v.seat,
+                v.turn,
+                v.hand_no,
+                std::mem::discriminant(&v.phase),
+                v.counts,
+                v.scores
+            )
+        });
+        log::debug!(
+            "state: screen {:?} menu_row {} cursor {} choosing {} help {} hot {} viewer {} curtain {:?} {}",
+            self.screen,
+            self.menu_row,
+            self.cursor,
+            self.choosing.is_some(),
+            self.help,
+            self.hot,
+            self.viewer,
+            self.curtain,
+            game.unwrap_or_default()
+        );
     }
 
     fn hear(&mut self, msg: Option<ToGuest>) {
@@ -499,7 +667,11 @@ impl App {
             0 => s.rules = (s.rules as i32 + step).rem_euclid(3) as usize,
             1 => s.players = ((s.players as i32 - 2 + step).rem_euclid(3) + 2) as usize,
             2 if s.players == 4 => s.teams = !s.teams,
-            3 => {
+            ROW_PEOPLE => {
+                let n = s.players as i32;
+                s.people = ((s.people() as i32 - 1 + step).rem_euclid(n) + 1) as usize;
+            }
+            4 => {
                 let i = Strength::ALL
                     .iter()
                     .position(|&x| x == s.strength)
@@ -508,6 +680,7 @@ impl App {
             }
             _ => {}
         }
+        s.people = s.people();
     }
 
     fn menu_key(&mut self, code: KeyCode) {
@@ -652,6 +825,15 @@ impl App {
             self.help = false;
             return;
         }
+        if self.curtain.is_some() {
+            match code {
+                KeyCode::Enter | KeyCode::Char(' ') => self.reveal(),
+                KeyCode::Char('q') | KeyCode::Esc => self.quit_table(),
+                KeyCode::Char('?') | KeyCode::F(1) => self.help = true,
+                _ => {}
+            }
+            return;
+        }
         let Some(view) = self.view() else { return };
         if !view.playing() {
             match code {
@@ -734,6 +916,17 @@ impl App {
             return;
         }
         let (x, y) = (m.column as i32, m.row as i32);
+        let button = self
+            .hits
+            .buttons
+            .iter()
+            .find(|r| inside(x, y, (r.0, r.1, r.2, r.3)))
+            .map(|r| r.4);
+        log::debug!("tap at {x},{y} on {:?}: {button:?}", self.screen);
+        if let Some(button) = button {
+            self.press(button);
+            return;
+        }
         let row = self
             .hits
             .rows
@@ -743,12 +936,9 @@ impl App {
         match self.screen {
             Screen::Menu => {
                 let Some(row) = row else { return };
-                let again = self.menu_row == row;
-                self.menu_row = row;
+                self.pick_menu_row(row);
                 if row >= ROW_PLAY {
                     self.menu_key(KeyCode::Enter);
-                } else if again && row != ROW_NAME {
-                    self.menu_key(KeyCode::Right);
                 }
                 return;
             }
@@ -759,8 +949,17 @@ impl App {
                 }
                 return;
             }
-            Screen::Lobby => return,
+            Screen::Lobby => {
+                if let Some(seat) = row {
+                    self.press(Button::Seat(seat));
+                }
+                return;
+            }
             Screen::Table => {}
+        }
+        if self.curtain.is_some() {
+            self.reveal();
+            return;
         }
         let Some(view) = self.view() else { return };
         if self.help || !view.playing() {
@@ -800,6 +999,349 @@ impl App {
         }
         if self.hits.boneyard.is_some_and(|r| inside(x, y, r)) {
             self.draw(&view);
+        }
+    }
+
+    /// A menu row picked by a tap, leaving the name row tidy.
+    fn pick_menu_row(&mut self, row: usize) {
+        if self.menu_row == ROW_NAME && row != ROW_NAME {
+            self.name = table::clean(&self.name);
+        }
+        self.menu_row = row;
+        self.notice = None;
+    }
+
+    /// A button tapped or clicked.
+    pub fn press(&mut self, button: Button) {
+        log::info!("press {button:?}");
+        match button {
+            Button::Change(row, step) => {
+                self.pick_menu_row(row);
+                self.change(step);
+            }
+            Button::Quit => self.quit = true,
+            Button::Back => match self.screen {
+                Screen::Join if self.typing.is_some() => self.typing = None,
+                Screen::Join | Screen::Lobby => self.leave(None),
+                _ => {}
+            },
+            Button::TypeAddress => {
+                self.notice = None;
+                self.typing = Some(String::new());
+            }
+            Button::JoinTyped => self.join_key(KeyCode::Enter),
+            Button::Deal => self.lobby_key(KeyCode::Enter),
+            Button::Seat(seat) => {
+                if seat > 0 && matches!(self.session, Session::Hosting(_)) {
+                    self.lobby_seat = seat;
+                }
+            }
+            Button::Move(seat, by) => {
+                self.press(Button::Seat(seat));
+                if self.lobby_seat == seat {
+                    let code = if by < 0 { KeyCode::Left } else { KeyCode::Right };
+                    self.seat_key(code);
+                }
+            }
+            Button::Draw => {
+                if let Some(view) = self.view()
+                    && self.your_turn(&view)
+                {
+                    self.draw(&view);
+                }
+            }
+            Button::Help => self.help = true,
+            Button::Menu => self.quit_table(),
+            Button::Next => {
+                if !self.demo {
+                    self.help = false;
+                    self.ready();
+                }
+            }
+            Button::CancelEnd => self.choosing = None,
+            Button::Reveal => self.reveal(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai;
+    use crate::game::Phase;
+    use crate::rng::Rng;
+    use crate::ui;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use std::time::Duration;
+
+    /// Draw a frame at 100x30, as the program does, keeping its tap targets.
+    fn frame(app: &mut App) {
+        frame_at(app, 100, 30);
+    }
+
+    fn frame_at(app: &mut App, w: u16, h: u16) {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        app.hits = ui::render(app, &mut buf);
+    }
+
+    fn tap_at(app: &mut App, x: i32, y: i32) {
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x as u16,
+            row: y as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    /// Tap the middle of a button on the screen as drawn now.
+    fn tap(app: &mut App, button: Button) {
+        frame(app);
+        let r = *app
+            .hits
+            .buttons
+            .iter()
+            .find(|r| r.4 == button)
+            .unwrap_or_else(|| panic!("no {button:?} on the {:?} screen", app.screen));
+        tap_at(app, r.0 + r.2 / 2, r.1 + r.3 / 2);
+    }
+
+    /// Tap the middle of a row (a menu row, a table found, a seat).
+    fn tap_row(app: &mut App, row: usize) {
+        frame(app);
+        let r = *app
+            .hits
+            .rows
+            .iter()
+            .find(|r| r.4 == row)
+            .unwrap_or_else(|| panic!("no row {row} on the {:?} screen", app.screen));
+        tap_at(app, r.0 + r.2 / 2, r.1 + r.3 / 2);
+    }
+
+    fn table(app: &App) -> &Table {
+        match &app.session {
+            Session::Here(t) => t,
+            _ => panic!("not playing here"),
+        }
+    }
+
+    /// Let the table move on without waiting for the computer's pauses.
+    fn later(app: &mut App) {
+        app.tick(Instant::now() + Duration::from_secs(10));
+    }
+
+    /// Two people at one keyboard play a whole game of each kind, with a
+    /// computer in between them in the three-player game: a hand is only
+    /// ever shown to the person whose turn it is or who was called to the
+    /// screen, and every new deal calls someone before any hand is shown.
+    #[test]
+    fn two_people_take_turns_at_one_keyboard() {
+        for (rules, players) in [(0, 2), (1, 3), (2, 2)] {
+            let mut app = App::new(7 + rules as u64, rules, false);
+            app.settings.players = players;
+            app.settings.people = 2;
+            app.menu_row = ROW_PLAY;
+            app.key(KeyEvent::from(KeyCode::Enter));
+            assert!(app.hot);
+            assert_eq!(app.screen, Screen::Table);
+            assert!(app.curtain.is_some(), "the first deal calls someone");
+            let mut rng = Rng::new(3);
+            let mut hands = 0;
+            for _ in 0..20_000 {
+                frame(&mut app);
+                let t = table(&app);
+                match t.game.phase {
+                    Phase::GameOver { .. } => break,
+                    Phase::HandOver(_) => {
+                        hands += 1;
+                        // one tap is ready for both people here
+                        tap(&mut app, Button::Next);
+                        assert!(
+                            matches!(table(&app).game.phase, Phase::Playing),
+                            "the next hand is dealt"
+                        );
+                        assert!(app.curtain.is_some(), "a new deal hides the tiles");
+                        continue;
+                    }
+                    Phase::Playing => {}
+                }
+                if let Some(seat) = app.curtain {
+                    assert!(app.hits.hand.is_empty(), "no tile can be picked");
+                    assert_eq!(table(&app).next_here(), Some(seat));
+                    // a tap anywhere on the table takes the screen
+                    tap_at(&mut app, 50, 10);
+                    assert_eq!(app.curtain, None);
+                    assert_eq!(app.viewer, seat);
+                    continue;
+                }
+                let view = app.view().unwrap();
+                let turn = table(&app).game.turn;
+                if table(&app).here().contains(&turn) {
+                    // the hand shown is the one whose turn it is
+                    assert_eq!(app.viewer, turn, "only the player to move sees a hand");
+                    if view.legal() != vec![Action::Pass] {
+                        let action = ai::choose(&view, Strength::Normal, &mut rng);
+                        app.act(action);
+                        continue;
+                    }
+                }
+                later(&mut app);
+            }
+            assert!(
+                matches!(table(&app).game.phase, Phase::GameOver { .. }),
+                "the game ended"
+            );
+            assert!(hands > 0);
+            // by name, not "You"
+            assert!(app.log.iter().all(|l| !l.starts_with("You ")), "{:?}", app.log);
+        }
+    }
+
+    /// Every choice on every screen works by tapping alone.
+    #[test]
+    fn everything_by_tapping() {
+        let mut app = App::new(11, 2, false);
+        frame(&mut app);
+        // the menu: each value changes with one tap, either way
+        tap(&mut app, Button::Change(1, 1));
+        assert_eq!(app.settings.players, 3);
+        tap(&mut app, Button::Change(1, -1));
+        assert_eq!(app.settings.players, 2);
+        tap(&mut app, Button::Change(0, 1));
+        assert_eq!(app.settings.rules, 0);
+        tap(&mut app, Button::Change(0, -1));
+        assert_eq!(app.settings.rules, 2);
+        tap(&mut app, Button::Change(4, 1));
+        assert_eq!(app.settings.strength, Strength::Hard);
+        tap(&mut app, Button::Change(ROW_PEOPLE, 1));
+        assert_eq!(app.settings.people(), 2);
+        tap(&mut app, Button::Change(ROW_PEOPLE, 1));
+        assert_eq!(app.settings.people(), 1, "round again to one");
+        tap(&mut app, Button::Change(1, 1));
+        tap(&mut app, Button::Change(1, 1));
+        assert_eq!(app.settings.players, 4);
+        tap(&mut app, Button::Change(2, 1));
+        assert!(app.settings.teams);
+        tap(&mut app, Button::Change(2, 1));
+        tap(&mut app, Button::Change(1, 1));
+        assert_eq!(app.settings.players, 2);
+
+        // the Join screen and back
+        tap_row(&mut app, ROW_JOIN);
+        assert_eq!(app.screen, Screen::Join);
+        tap(&mut app, Button::TypeAddress);
+        assert!(app.typing.is_some());
+        tap(&mut app, Button::Back);
+        assert!(app.typing.is_none());
+        tap(&mut app, Button::Back);
+        assert_eq!(app.screen, Screen::Menu);
+
+        // hosting: the lobby, moving a seat, dealing
+        tap(&mut app, Button::Change(1, 1));
+        tap(&mut app, Button::Change(1, 1));
+        tap_row(&mut app, ROW_HOST);
+        assert_eq!(app.screen, Screen::Lobby);
+        tap_row(&mut app, 3);
+        assert_eq!(app.lobby_seat, 3);
+        tap(&mut app, Button::Move(2, 1));
+        assert_eq!(app.lobby_seat, 3, "picked seat 2 and moved it on to 3");
+        tap(&mut app, Button::Deal);
+        assert_eq!(app.screen, Screen::Table);
+        tap(&mut app, Button::Menu);
+        assert_eq!(app.screen, Screen::Menu);
+        tap(&mut app, Button::Change(1, 1));
+        tap(&mut app, Button::Change(1, 1));
+        assert_eq!(app.settings.players, 3);
+        tap(&mut app, Button::Change(1, 1));
+        assert_eq!(app.settings.players, 4);
+        tap(&mut app, Button::Change(1, 1));
+        assert_eq!(app.settings.players, 2);
+
+        // a game against the computer, played by taps
+        tap_row(&mut app, ROW_PLAY);
+        assert_eq!(app.screen, Screen::Table);
+        tap(&mut app, Button::Help);
+        assert!(app.help);
+        tap_at(&mut app, 50, 15);
+        assert!(!app.help, "a tap closes the help");
+        let mut plays = 0;
+        let mut draws = 0;
+        for _ in 0..5_000 {
+            frame(&mut app);
+            let view = app.view().unwrap();
+            if !view.playing() {
+                if matches!(view.phase, Phase::GameOver { .. }) {
+                    break;
+                }
+                tap(&mut app, Button::Next);
+                continue;
+            }
+            if !app.your_turn(&view) || view.legal() == vec![Action::Pass] {
+                later(&mut app);
+                continue;
+            }
+            let legal = view.legal();
+            let before = view.board.len();
+            if legal == vec![Action::Draw] {
+                tap(&mut app, Button::Draw);
+                draws += 1;
+                assert_ne!(app.view().unwrap().boneyard, view.boneyard);
+                continue;
+            }
+            // tap a tile that fits; if it goes in one place only, a second
+            // tap plays it, else tap where it goes
+            let i = view
+                .hand
+                .iter()
+                .position(|&t| legal.iter().any(|a| matches!(a, Action::Play(p, _) if *p == t)))
+                .unwrap();
+            let r = app.hits.hand[i];
+            // a tile already picked plays on its first tap
+            let picked_already = app.cursor == i;
+            tap_at(&mut app, r.0 + r.2 / 2, r.1 + r.3 / 2);
+            if picked_already && app.view().unwrap().board.len() == before + 1 {
+                plays += 1;
+                continue;
+            }
+            assert_eq!(app.cursor, i);
+            frame(&mut app);
+            if app.hits.ends.len() > 1 {
+                let e = app.hits.ends[app.hits.ends.len() - 1];
+                tap_at(&mut app, e.0 + e.2 / 2, e.1 + e.3 / 2);
+            } else {
+                tap_at(&mut app, r.0 + r.2 / 2, r.1 + r.3 / 2);
+            }
+            assert_eq!(app.view().unwrap().board.len(), before + 1, "the tap played it");
+            plays += 1;
+        }
+        assert!(plays > 10, "{plays} plays");
+        assert!(matches!(app.view().unwrap().phase, Phase::GameOver { .. }));
+        let _ = draws;
+        tap(&mut app, Button::Menu);
+        assert_eq!(app.screen, Screen::Menu);
+        tap(&mut app, Button::Quit);
+        assert!(app.quit);
+    }
+
+    /// The smallest window still draws every screen without a tap target
+    /// falling off it.
+    #[test]
+    fn targets_fit_the_smallest_window() {
+        let mut app = App::new(5, 2, false);
+        app.settings.people = 2;
+        for _ in 0..3 {
+            frame_at(&mut app, 64, 22);
+            for b in &app.hits.buttons {
+                assert!(b.0 >= 0 && b.1 >= 0 && b.0 + b.2 <= 64 && b.1 + b.3 <= 22, "{b:?}");
+            }
+            match app.screen {
+                Screen::Menu => {
+                    app.menu_row = ROW_PLAY;
+                    app.key(KeyEvent::from(KeyCode::Enter));
+                }
+                Screen::Table if app.curtain.is_some() => app.reveal(),
+                _ => {}
+            }
         }
     }
 }

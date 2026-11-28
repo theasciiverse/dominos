@@ -5,10 +5,11 @@ beside chess-tui, termsuji (Go) and Nard (backgammon). Own git repo,
 branch `main`, private at github.com/theasciiverse/dominos. Licence: MIT
 (David, 2026-10-27).
 
-**Status (2026-10-28):** version 0.5.0 playable: the Block game, the
+**Status (2026-11-28):** version 0.6.0 playable: the Block game, the
 Draw game and All Fives, two to four players, partners at four, against
-the computer at three strengths or with people on the local network,
-keys and mouse, help (F1 or ?), `--demo`.
+the computer at three strengths, with people on the local network, or
+with several people taking turns at one computer (hot seat), keys, mouse
+and touch (every choice one tap), help (F1 or ?), `--demo`.
 What comes next, release by release, is in `ROADMAP.md`.
 
 On the website mockup since 2026-10-26 with the NEW! banner: an entry in
@@ -115,7 +116,19 @@ next player's likely reply from the tiles it cannot see and the numbers
 that player has shown they lack.
 
 Options: `--seed N`, `--demo`, `--rules block|draw|fives`,
-`--quit-after SECONDS`; `RUST_LOG=debug dominos 2>game.log`.
+`--quit-after SECONDS`; `RUST_LOG=debug dominos 2>game.log` logs every
+key and tap as it arrives, each button pressed, the screen passing between
+people, and the state once a second.
+
+Hot seat (0.6.0): `Settings::people` people take seats 0 and on as
+`Sitter::Here`; `App::viewer` is the seat whose view is drawn and
+`App::curtain` the seat called to the screen (every hand face down until
+they take it). `App::follow_turn` calls the next person here
+(`Table::next_here`) when the turn reaches someone other than the viewer,
+and on every deal. Several people go by their names (the menu's for the
+first, then Player 2 and on), never "You". Taps: `Hits::buttons` holds a
+`Button` per target, checked before rows, ends and tiles;
+`app::tests::everything_by_tapping` plays a game by taps alone.
 
 ## Open questions (David's to decide)
 

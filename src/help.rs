@@ -56,4 +56,9 @@ pub const KEYS: &[&str] = &[
     "Enter  Space      play it; where it fits two ways, ← → choose the end",
     "D                 draw from the boneyard",
     "?  F1             this help          Q  Esc   back to the menu",
+    "",
+    "Mouse or touch: tap a tile to pick it, tap it again or tap where it",
+    "goes to play it; tap the boneyard or Draw to draw. Every button works",
+    "with one tap. Taking turns at one computer, the tiles stay face down",
+    "until the person called to the screen taps it or presses Enter.",
 ];

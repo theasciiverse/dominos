@@ -125,6 +125,16 @@ pub fn small(buf: &mut Buffer, x: i32, y: i32, upright: bool, a: u8, b: u8, look
     }
 }
 
+/// A tile face down, standing: as large (5x7) or small (3x3) as the face
+/// it hides.
+pub fn back(buf: &mut Buffer, x: i32, y: i32, large: bool) {
+    let (w, h) = if large { (5, 7) } else { (3, 3) };
+    let style = Style::new().fg(SEAM).bg(IVORY_DIM);
+    for r in 0..h {
+        put(buf, x, y + r, &"▒".repeat(w as usize), style);
+    }
+}
+
 /// The backs of `n` tiles, as a row of small bars.
 pub fn backs(n: usize) -> String {
     "▮".repeat(n)

@@ -76,7 +76,17 @@ fn main() -> io::Result<()> {
         while !app.quit {
             terminal.draw(|f| app.hits = ui::render(&app, f.buffer_mut()))?;
             if event::poll(Duration::from_millis(50))? {
-                match event::read()? {
+                let ev = event::read()?;
+                // every input as it arrives, before it does anything
+                match &ev {
+                    Event::Key(k) => log::debug!("key {:?} {:?} {:?}", k.code, k.modifiers, k.kind),
+                    Event::Mouse(m) if !matches!(m.kind, event::MouseEventKind::Moved) => {
+                        log::debug!("mouse {:?} at {},{}", m.kind, m.column, m.row)
+                    }
+                    Event::Resize(w, h) => log::debug!("resize {w}x{h}"),
+                    _ => {}
+                }
+                match ev {
                     Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
                     Event::Mouse(m) => app.mouse(m),
                     _ => {}

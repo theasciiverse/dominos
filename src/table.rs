@@ -26,11 +26,19 @@ pub struct Settings {
     pub players: usize,
     pub teams: bool,
     pub strength: Strength,
+    /// People taking turns at this keyboard when playing here (hot seat),
+    /// in the first seats; the computer plays the rest.
+    pub people: usize,
 }
 
 impl Settings {
     pub fn teams(&self) -> bool {
         self.teams && self.players == 4
+    }
+
+    /// The people at this keyboard, never more than the seats.
+    pub fn people(&self) -> usize {
+        self.people.clamp(1, self.players)
     }
 }
 
@@ -109,6 +117,26 @@ impl Table {
 
     fn human(&self, seat: usize) -> bool {
         !matches!(self.sitters[seat], Sitter::Computer(_))
+    }
+
+    /// The seats played from this keyboard.
+    pub fn here(&self) -> Vec<usize> {
+        (0..self.sitters.len())
+            .filter(|&s| self.sitters[s] == Sitter::Here)
+            .collect()
+    }
+
+    /// The seat played from this keyboard that moves next, counting from
+    /// the seat whose turn it is; `None` between hands or when nobody here
+    /// plays.
+    pub fn next_here(&self) -> Option<usize> {
+        if !self.game_on() {
+            return None;
+        }
+        let n = self.sitters.len();
+        (0..n)
+            .map(|i| (self.game.turn + i) % n)
+            .find(|&s| self.sitters[s] == Sitter::Here)
     }
 
     /// The people the next deal waits for.
@@ -471,6 +499,7 @@ mod tests {
             players: 4,
             teams: true,
             strength: Strength::Normal,
+            people: 1,
         };
         let mut lobby = HostLobby::open(settings, "Host").unwrap();
         let addr = SocketAddr::from(([127, 0, 0, 1], lobby.server.port));
@@ -512,6 +541,7 @@ mod tests {
             players: 4,
             teams: true,
             strength: Strength::Normal,
+            people: 1,
         };
         let mut lobby = HostLobby::open(settings, "Host").unwrap();
         let addr = SocketAddr::from(([127, 0, 0, 1], lobby.server.port));

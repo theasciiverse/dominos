@@ -2,10 +2,12 @@
 //! table, and the table itself, with the layout in the middle, the
 //! others' hands above and the person's hand below.
 
-use crate::app::{App, Hits, ROW_HOST, ROW_JOIN, ROW_NAME, ROW_PLAY, Screen, Session};
+use crate::app::{
+    App, Button, Hits, ROW_HOST, ROW_JOIN, ROW_NAME, ROW_PEOPLE, ROW_PLAY, Screen, Session,
+};
 use crate::draw::{
-    self, BONE_LAST, CRIMSON, FELT, FELT_DARK, GOLD, IVORY, IVORY_DIM, Look, MUTED, TEXT, backs,
-    centred, fill, put,
+    self, BONE_LAST, CRIMSON, FELT, FELT_DARK, FELT_LIGHT, GOLD, IVORY, IVORY_DIM, Look, MUTED,
+    TEXT, backs, centred, fill, put,
 };
 use crate::game::{Action, HandResult, Phase};
 use crate::help;
@@ -34,6 +36,90 @@ fn chosen() -> Style {
     bold(Style::new().fg(IVORY).bg(CRIMSON))
 }
 
+/// How a button looks: a lighter patch of baize, crimson when chosen.
+fn chip(on: bool) -> Style {
+    if on {
+        chosen()
+    } else {
+        bold(Style::new().fg(IVORY).bg(FELT_LIGHT))
+    }
+}
+
+/// A button `bw` wide and `bh` tall (1, or 3 with room around the label),
+/// centred on `w`, its label in the middle row.
+#[allow(clippy::too_many_arguments)]
+fn big_button(
+    buf: &mut Buffer,
+    hits: &mut Hits,
+    w: i32,
+    y: i32,
+    bw: i32,
+    bh: i32,
+    label: &str,
+    on: bool,
+    button: Option<Button>,
+) {
+    let x = (w - bw) / 2;
+    let style = chip(on);
+    for r in 0..bh {
+        put(buf, x, y + r, &" ".repeat(bw as usize), style);
+    }
+    let text = if on {
+        format!("▸ {label} ◂")
+    } else {
+        label.to_string()
+    };
+    centred(buf, x, y + bh / 2, bw, &text, style);
+    if let Some(button) = button {
+        hits.buttons.push((x, y, bw, bh, button));
+    }
+}
+
+/// A line of keys and buttons: the parts with a button are drawn as chips
+/// and can be tapped. Plain hints are left out first when the line does
+/// not fit `width`. `right` sets it against the right edge of `x..x+width`,
+/// else it is centred there.
+#[allow(clippy::too_many_arguments)]
+fn keys(
+    buf: &mut Buffer,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    width: i32,
+    right: bool,
+    bg: ratatui::style::Color,
+    parts: &[(&str, Option<Button>)],
+) {
+    let gap = 2;
+    let len = |p: &(&str, Option<Button>)| {
+        p.0.chars().count() as i32 + if p.1.is_some() { 2 } else { 0 }
+    };
+    let total = |ps: &[(&str, Option<Button>)]| {
+        ps.iter().map(len).sum::<i32>() + gap * (ps.len() as i32 - 1).max(0)
+    };
+    let mut shown: Vec<(&str, Option<Button>)> = parts.to_vec();
+    if total(&shown) > width {
+        shown.retain(|p| p.1.is_some());
+    }
+    let tw = total(&shown);
+    let mut cx = if right {
+        x + width - tw
+    } else {
+        x + (width - tw) / 2
+    };
+    for p in &shown {
+        let l = len(p);
+        match p.1 {
+            Some(button) => {
+                put(buf, cx, y, &format!(" {} ", p.0), chip(false));
+                hits.buttons.push((cx, y, l, 1, button));
+            }
+            None => put(buf, cx, y, p.0, Style::new().fg(MUTED).bg(bg)),
+        }
+        cx += l + gap;
+    }
+}
+
 pub fn render(app: &App, buf: &mut Buffer) -> Hits {
     let (w, h) = (buf.area.width as i32, buf.area.height as i32);
     fill(buf, 0, 0, w, h, FELT);
@@ -46,7 +132,7 @@ pub fn render(app: &App, buf: &mut Buffer) -> Hits {
     match app.screen {
         Screen::Menu => menu(app, buf, w, h, &mut hits),
         Screen::Join => join(app, buf, w, h, &mut hits),
-        Screen::Lobby => lobby(app, buf, w, h),
+        Screen::Lobby => lobby(app, buf, w, h, &mut hits),
         Screen::Table => {
             if let Some(view) = app.view() {
                 table(app, &view, buf, w, h, &mut hits);
@@ -82,26 +168,34 @@ fn title(buf: &mut Buffer, w: i32, top: i32, tiles: bool) -> i32 {
 }
 
 fn menu(app: &App, buf: &mut Buffer, w: i32, h: i32, hits: &mut Hits) {
-    let roomy = h >= 32;
-    let top = if roomy { (h - 32) / 2 + 1 } else { 1 };
+    // tiles under the name and tall buttons, when there is room
+    let roomy = h >= 38;
+    let tall = h >= 28;
+    let top = if roomy { (h - 38) / 2 + 1 } else { 1 };
     let y0 = title(buf, w, top, roomy) + 1;
     let s = &app.settings;
     let rules = rules::ALL[s.rules];
     let x = w / 2 - 22;
     let mut y = y0;
-    let mut row = |buf: &mut Buffer, i: usize, label: &str, value: &str, y: i32, live: bool| {
+    // a row: its label picks it, ◂ steps its value down and the rest of the
+    // value steps it up, so each change is one tap
+    let row = |buf: &mut Buffer, hits: &mut Hits, i: usize, label: &str, value: &str, y: i32, live: bool| {
         let on = app.menu_row == i;
         let style = if on { bold(plain(IVORY)) } else { plain(MUTED) };
         put(buf, x, y, label, style);
         let shown = match (on, live) {
-            (true, true) => format!("◂ {value} ▸"),
-            (true, false) => format!("  {value}▏"),
+            (true, false) if i == ROW_NAME => format!("  {value}▏"),
+            (_, true) => format!("◂ {value} ▸"),
             _ => format!("  {value}  "),
         };
         put(buf, x + 13, y, &shown, if on { chosen() } else { style });
+        if live {
+            hits.buttons.push((x + 13, y, 3, 1, Button::Change(i, -1)));
+            hits.buttons.push((x + 16, y, 28, 1, Button::Change(i, 1)));
+        }
         hits.rows.push((x, y, 44, 1, i));
     };
-    row(buf, 0, "Game", rules.name, y, true);
+    row(buf, hits, 0, "Game", rules.name, y, true);
     put(buf, x + 2, y + 1, rules.blurb, plain(TEXT));
     let source = format!("Rules: {}", rules.source);
     put(
@@ -112,42 +206,53 @@ fn menu(app: &App, buf: &mut Buffer, w: i32, h: i32, hits: &mut Hits) {
         plain(MUTED).add_modifier(Modifier::ITALIC),
     );
     y += 4;
-    row(buf, 1, "Players", &s.players.to_string(), y, true);
+    row(buf, hits, 1, "Players", &s.players.to_string(), y, true);
     let partners = match (s.players, s.teams) {
         (4, true) => "yes, opposite",
         (4, false) => "no",
         _ => "only with 4",
     };
-    row(buf, 2, "Partners", partners, y + 1, s.players == 4);
-    row(buf, 3, "Computer", s.strength.name(), y + 2, true);
-    row(buf, ROW_NAME, "Your name", &app.name, y + 3, false);
-    y += 5;
+    row(buf, hits, 2, "Partners", partners, y + 1, s.players == 4);
+    let people = match s.people() {
+        1 => "you alone".to_string(),
+        n => format!("{n}, taking turns"),
+    };
+    row(buf, hits, ROW_PEOPLE, "People here", &people, y + 2, true);
+    row(buf, hits, 4, "Computer", s.strength.name(), y + 3, true);
+    row(buf, hits, ROW_NAME, "Your name", &app.name, y + 4, false);
+    y += 6;
+    let play = if s.people() > 1 {
+        "Play here, taking turns"
+    } else {
+        "Play against the computer"
+    };
     let buttons = [
-        (ROW_PLAY, "Play against the computer"),
+        (ROW_PLAY, play),
         (ROW_HOST, "Host a table on the network"),
         (ROW_JOIN, "Join a table on the network"),
     ];
+    let bh = if tall { 3 } else { 1 };
     for (i, label) in buttons {
         let on = app.menu_row == i;
-        let text = if on {
-            format!("▸ {label} ◂")
-        } else {
-            format!("  {label}  ")
-        };
-        let style = if on { chosen() } else { banded(TEXT) };
-        centred(buf, 0, y, w, &text, style);
-        hits.rows.push((w / 2 - 16, y, 32, 1, i));
-        y += 1;
+        // the row is the tap target: it picks the row and goes
+        hits.rows.push(((w - 36) / 2, y, 36, bh, i));
+        big_button(buf, hits, w, y, 36, bh, label, on, None);
+        y += bh + if tall { 1 } else { 0 };
     }
     if let Some(notice) = &app.notice {
         centred(buf, 0, y + 1, w, notice, plain(GOLD));
     }
-    let keys = if app.menu_row == ROW_NAME {
-        "type your name   Enter done   ↑↓ choose"
+    let parts: &[(&str, Option<Button>)] = if app.menu_row == ROW_NAME {
+        &[("type your name", None), ("Enter done", None), ("↑↓ choose", None)]
     } else {
-        "↑↓ choose   ←→ change   Enter go   Q quit"
+        &[
+            ("↑↓ choose", None),
+            ("←→ change", None),
+            ("Enter go", None),
+            ("Q quit", Some(Button::Quit)),
+        ]
     };
-    centred(buf, 0, h - 1, w, keys, plain(MUTED));
+    keys(buf, hits, 0, h - 1, w, false, FELT, parts);
 }
 
 /// A line on a table found or waiting: the game, the players.
@@ -214,24 +319,32 @@ fn join(app: &App, buf: &mut Buffer, w: i32, h: i32, hits: &mut Hits) {
             let on = app.join_row == row;
             let style = if on { chosen() } else { plain(MUTED) };
             put(buf, x, y, " Type an address… ", style);
-            hits.rows.push((x, y, 20, 1, row));
+            hits.rows.push((x, y, w - 2 * x, 1, row));
         }
     }
     if let Some(notice) = &app.notice {
         centred(buf, 0, y + 2, w, notice, plain(GOLD));
     }
-    let keys = if app.typing.is_some() {
-        format!(
-            "a name or number, :port if not {}   Enter join   Esc back",
-            net::PORT
-        )
+    if app.typing.is_some() {
+        let how = format!("a name or number, :port if not {}", net::PORT);
+        let parts = [
+            (how.as_str(), None),
+            ("Enter join", Some(Button::JoinTyped)),
+            ("Esc back", Some(Button::Back)),
+        ];
+        keys(buf, hits, 0, h - 1, w, false, FELT, &parts);
     } else {
-        "↑↓ choose   Enter join   A type an address   Esc back".to_string()
-    };
-    centred(buf, 0, h - 1, w, &keys, plain(MUTED));
+        let parts = [
+            ("↑↓ choose", None),
+            ("Enter join", None),
+            ("A type an address", Some(Button::TypeAddress)),
+            ("Esc back", Some(Button::Back)),
+        ];
+        keys(buf, hits, 0, h - 1, w, false, FELT, &parts);
+    }
 }
 
-fn lobby(app: &App, buf: &mut Buffer, w: i32, h: i32) {
+fn lobby(app: &App, buf: &mut Buffer, w: i32, h: i32, hits: &mut Hits) {
     let (lobby, host_here, me): (Option<Lobby>, bool, Option<usize>) = match &app.session {
         Session::Hosting(l) => (Some(l.lobby()), true, Some(0)),
         Session::Guest(g) => (g.lobby.clone(), false, g.seat),
@@ -240,7 +353,7 @@ fn lobby(app: &App, buf: &mut Buffer, w: i32, h: i32) {
     let mut y = title(buf, w, 1, false) + 1;
     let Some(lobby) = lobby else {
         centred(buf, 0, y, w, "Joining…", plain(MUTED));
-        centred(buf, 0, h - 1, w, "Esc back", plain(MUTED));
+        keys(buf, hits, 0, h - 1, w, false, FELT, &[("Esc back", Some(Button::Back))]);
         return;
     };
     let host = lobby.names[0].clone().unwrap_or_default();
@@ -270,11 +383,7 @@ fn lobby(app: &App, buf: &mut Buffer, w: i32, h: i32) {
             ),
         };
         let picked = host_here && lobby.players > 2 && seat == app.lobby_seat;
-        let (text, style) = if picked {
-            (format!("{text} ◂▸"), chosen())
-        } else {
-            (text, style)
-        };
+        let style = if picked { chosen() } else { style };
         let marker = if picked { "▸" } else { " " };
         put(buf, x - 2, y, marker, bold(plain(CRIMSON)));
         put(
@@ -284,7 +393,18 @@ fn lobby(app: &App, buf: &mut Buffer, w: i32, h: i32) {
             &format!("Seat {}{partner}", seat + 1),
             plain(MUTED),
         );
-        put(buf, x + 10, y, &text, style);
+        // the host taps a seat to pick it, and the arrows beside it to
+        // move whoever sits there
+        let movable = host_here && lobby.players > 2;
+        if movable && seat > 0 {
+            hits.rows.push((x - 2, y, w - x, 1, seat));
+            put(buf, x + 10, y, " ◂ ", chip(false));
+            put(buf, x + 14, y, " ▸ ", chip(false));
+            hits.buttons.push((x + 10, y, 3, 1, Button::Move(seat, -1)));
+            hits.buttons.push((x + 14, y, 3, 1, Button::Move(seat, 1)));
+        }
+        let nx = if movable { x + 18 } else { x + 10 };
+        put(buf, nx, y, &text, style);
         y += 1;
     }
     if lobby.teams {
@@ -315,17 +435,31 @@ fn lobby(app: &App, buf: &mut Buffer, w: i32, h: i32) {
             plain(TEXT),
         );
     }
-    for (i, line) in app.log.iter().rev().take(3).enumerate() {
-        centred(buf, 0, y + 2 + i as i32, w, line, plain(MUTED));
+    if host_here {
+        let bh = if h >= 30 { 3 } else { 1 };
+        y += 2;
+        big_button(buf, hits, w, y, 30, bh, "Deal", true, Some(Button::Deal));
+        y += bh;
     }
-    let keys = if host_here && lobby.players > 2 {
-        "↑↓ choose a seat   ←→ move them   Enter deal   Esc close the table"
+    for (i, line) in app.log.iter().rev().take(3).enumerate() {
+        centred(buf, 0, y + 1 + i as i32, w, line, plain(MUTED));
+    }
+    let parts: &[(&str, Option<Button>)] = if host_here && lobby.players > 2 {
+        &[
+            ("↑↓ choose a seat", None),
+            ("←→ move them", None),
+            ("Enter deal", Some(Button::Deal)),
+            ("Esc close the table", Some(Button::Back)),
+        ]
     } else if host_here {
-        "Enter deal   Esc close the table"
+        &[
+            ("Enter deal", Some(Button::Deal)),
+            ("Esc close the table", Some(Button::Back)),
+        ]
     } else {
-        "Esc leave"
+        &[("Esc leave", Some(Button::Back))]
     };
-    centred(buf, 0, h - 1, w, keys, plain(MUTED));
+    keys(buf, hits, 0, h - 1, w, false, FELT, parts);
 }
 
 fn table(app: &App, view: &View, buf: &mut Buffer, w: i32, h: i32, hits: &mut Hits) {
@@ -440,8 +574,14 @@ fn table(app: &App, view: &View, buf: &mut Buffer, w: i32, h: i32, hits: &mut Hi
     };
     let step = if large { 6 } else { 4 };
     let x0 = (w - hand.len() as i32 * step + 1) / 2;
+    // face down while the screen passes between people at this keyboard
+    let hidden = app.curtain.is_some();
     for (i, &t) in hand.iter().enumerate() {
         let x = x0 + i as i32 * step;
+        if hidden {
+            draw::back(buf, x, hand_y + 1, large);
+            continue;
+        }
         let picked = i == app.cursor && mine;
         let y = hand_y + if picked { 0 } else { 1 };
         let look = if mine && !playable(t) {
@@ -485,37 +625,47 @@ fn table(app: &App, view: &View, buf: &mut Buffer, w: i32, h: i32, hits: &mut Hi
         &format!("{:>3}", score(view.seat)),
         banded(GOLD),
     );
-    let hint = if app.demo {
-        "demo · Q quit".to_string()
+    let draw_here = legal.contains(&Action::Draw);
+    let mut parts: Vec<(&str, Option<Button>)> = Vec::new();
+    if app.demo {
+        parts.push(("demo", None));
+        parts.push(("Q quit", Some(Button::Menu)));
+    } else if hidden {
+        parts.push(("Enter take the screen", Some(Button::Reveal)));
+        parts.push(("? help", Some(Button::Help)));
+        parts.push(("Q menu", Some(Button::Menu)));
     } else if !mine {
-        "? help · Q menu".to_string()
+        parts.push(("? help", Some(Button::Help)));
+        parts.push(("Q menu", Some(Button::Menu)));
     } else if app.choosing.is_some() {
-        "←→ choose the end · Enter play · Esc back".to_string()
+        parts.push(("←→ choose the end", None));
+        parts.push(("Enter play", None));
+        parts.push(("Esc back", Some(Button::CancelEnd)));
     } else if legal == vec![Action::Draw] {
-        "You cannot play: D draw".to_string()
+        parts.push(("You cannot play:", None));
+        parts.push(("D draw", Some(Button::Draw)));
+        parts.push(("? help", Some(Button::Help)));
+        parts.push(("Q menu", Some(Button::Menu)));
     } else {
-        let draw = if legal.contains(&Action::Draw) {
-            " · D draw"
-        } else {
-            ""
-        };
-        format!("←→ tile · Enter play{draw} · ? help · Q menu")
-    };
-    put(
-        buf,
-        w - hint.chars().count() as i32 - 1,
-        h - 1,
-        &hint,
-        banded(MUTED),
-    );
+        parts.push(("←→ tile", None));
+        parts.push(("Enter play", None));
+        if draw_here {
+            parts.push(("D draw", Some(Button::Draw)));
+        }
+        parts.push(("? help", Some(Button::Help)));
+        parts.push(("Q menu", Some(Button::Menu)));
+    }
+    let left = mx + 5;
+    keys(buf, hits, left, h - 1, w - left - 1, true, FELT_DARK, &parts);
 
     if app.help {
         help_box(view, buf, w, h);
     } else {
         match &view.phase {
+            Phase::Playing if hidden => curtain(app, view, buf, w, h, hits),
             Phase::Playing => {}
-            Phase::HandOver(result) => hand_over(app, view, buf, w, h, result),
-            Phase::GameOver { winner } => game_over(app, view, buf, w, h, *winner),
+            Phase::HandOver(result) => hand_over(app, view, buf, w, h, result, hits),
+            Phase::GameOver { winner } => game_over(app, view, buf, w, h, *winner, hits),
         }
     }
 }
@@ -555,7 +705,8 @@ fn help_box(view: &View, buf: &mut Buffer, w: i32, h: i32) {
     let bw = 74.min(w);
     let bh = (lines.len() as i32 + 4).min(h);
     let (x, y) = frame(buf, w, h, bw, bh, "Help");
-    for (i, line) in lines.iter().enumerate() {
+    // on a short screen the last lines (about the mouse) are left out
+    for (i, line) in lines.iter().take(bh as usize - 4).enumerate() {
         let heading = line.chars().next().is_some_and(|c| c.is_uppercase())
             && line.chars().take(4).all(|c| c.is_uppercase() || c == ' ');
         let style = if heading {
@@ -567,23 +718,82 @@ fn help_box(view: &View, buf: &mut Buffer, w: i32, h: i32) {
     }
 }
 
-/// What the person presses to go on, or who everyone waits for.
-fn go_on(app: &App, view: &View, what: &str) -> String {
+/// The screen passing between people at this keyboard: whose turn is
+/// coming, with every hand face down until they take it. A tap anywhere
+/// takes it.
+fn curtain(app: &App, view: &View, buf: &mut Buffer, w: i32, h: i32, hits: &mut Hits) {
+    let Some(seat) = app.curtain else { return };
+    let who = app.name(view, seat);
+    let bw = 62.min(w);
+    let (x, y) = frame(buf, w, h, bw, 8, "Pass the screen");
+    centred(buf, x - 2, y + 1, bw, &format!("Over to {who}."), bold(banded(IVORY)));
+    centred(
+        buf,
+        x - 2,
+        y + 2,
+        bw,
+        "The others look away; nobody else's tiles are shown.",
+        banded(TEXT),
+    );
+    big_button(
+        buf,
+        hits,
+        w,
+        y + 4,
+        bw - 8,
+        1,
+        &format!("{who}: tap here, or Enter, to see your tiles"),
+        true,
+        Some(Button::Reveal),
+    );
+    // anywhere else on the table takes it too
+    hits.buttons.push((0, 1, w, h - 2, Button::Reveal));
+}
+
+/// What the person presses to go on, or who everyone waits for: buttons
+/// on row `y` of a box `bw` wide from `x`, or a line saying who is waited
+/// for.
+#[allow(clippy::too_many_arguments)]
+fn go_on(
+    app: &App,
+    view: &View,
+    buf: &mut Buffer,
+    hits: &mut Hits,
+    x: i32,
+    y: i32,
+    bw: i32,
+    what: &str,
+) {
     if app.demo {
-        return String::new();
+        return;
     }
     if view.waiting.contains(&view.seat) {
-        return format!("Enter: {what}");
+        let parts = [
+            ("Enter", None),
+            (what, Some(Button::Next)),
+            ("Q", None),
+            ("Menu", Some(Button::Menu)),
+        ];
+        keys(buf, hits, x, y, bw, false, FELT_DARK, &parts);
+        return;
     }
     let names: Vec<String> = view.waiting.iter().map(|&s| app.name(view, s)).collect();
-    if names.is_empty() {
-        String::new()
-    } else {
-        format!("Waiting for {}…", names.join(", "))
+    if !names.is_empty() {
+        let text = format!("Waiting for {}…", names.join(", "));
+        centred(buf, x, y, bw, &text, bold(banded(IVORY)));
     }
 }
 
-fn hand_over(app: &App, view: &View, buf: &mut Buffer, w: i32, h: i32, r: &HandResult) {
+#[allow(clippy::too_many_arguments)]
+fn hand_over(
+    app: &App,
+    view: &View,
+    buf: &mut Buffer,
+    w: i32,
+    h: i32,
+    r: &HandResult,
+    hits: &mut Hits,
+) {
     let n = view.players;
     let bw = 70.min(w);
     let bh = n as i32 * 2 + 8;
@@ -649,11 +859,19 @@ fn hand_over(app: &App, view: &View, buf: &mut Buffer, w: i32, h: i32, r: &HandR
         }
     };
     put(buf, x, y + bh - 4, note, banded(MUTED));
-    let next = go_on(app, view, "next hand");
-    centred(buf, x - 2, y + bh - 3, bw, &next, bold(banded(IVORY)));
+    go_on(app, view, buf, hits, x - 2, y + bh - 3, bw, "Next hand");
 }
 
-fn game_over(app: &App, view: &View, buf: &mut Buffer, w: i32, h: i32, winner: usize) {
+#[allow(clippy::too_many_arguments)]
+fn game_over(
+    app: &App,
+    view: &View,
+    buf: &mut Buffer,
+    w: i32,
+    h: i32,
+    winner: usize,
+    hits: &mut Hits,
+) {
     let sides = view.scores.len();
     let bw = 48.min(w);
     let bh = sides as i32 + 7;
@@ -689,6 +907,5 @@ fn game_over(app: &App, view: &View, buf: &mut Buffer, w: i32, h: i32, winner: u
             style,
         );
     }
-    let next = go_on(app, view, "play again · Q: menu");
-    centred(buf, x - 2, y + bh - 3, bw, &next, bold(banded(IVORY)));
+    go_on(app, view, buf, hits, x - 2, y + bh - 3, bw, "Play again");
 }
